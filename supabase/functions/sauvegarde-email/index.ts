@@ -6,7 +6,6 @@
 import { createClient } from "npm:@supabase/supabase-js@2.119.2";
 import { encodeBase64 } from "jsr:@std/encoding@1/base64";
 
-const PROPRIETAIRE = "jeremiedaniel.honore@gmail.com";
 const cors = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-cle-sauvegarde",
@@ -48,6 +47,11 @@ Deno.serve(async (req) => {
       auth: { persistSession: false },
     });
 
+    // Adresse du propriétaire : lue dans la base (fonction email_proprietaire), jamais écrite dans le code.
+    const { data: emailProprio, error: errEmail } = await admin.rpc("email_proprietaire");
+    if (errEmail || !emailProprio) return reponse(500, { erreur: "Adresse du propriétaire introuvable." });
+    const PROPRIETAIRE = String(emailProprio).toLowerCase();
+
     // Qui appelle ? La tâche programmée (clé privée) ou le propriétaire connecté.
     let source = "";
     const cle = Deno.env.get("CLE_SAUVEGARDE");
@@ -82,7 +86,7 @@ Deno.serve(async (req) => {
     const jour = new Intl.DateTimeFormat("fr-CA", { timeZone: "America/Martinique" }).format(new Date());
     const nb = (l: string) => (S[l] || []).length;
     const html = `
-      <p>Bonjour Jérémie,</p>
+      <p>Bonjour,</p>
       <p>Voici la sauvegarde ${source} de Sensation du <b>${jour}</b>.</p>
       <ul>
         <li>${nb("orders")} commandes</li>
