@@ -89,7 +89,22 @@ S=Object.assign(seed(),S);
 S.orders.forEach(o=>{if(o.statut==='demande')o.statut='attente'});
 if(!S.avances)S.avances=[];
 
-let SB=null,ME=null,ROLE='membre',MEMBRES=[],UID=null,DBOK=false,lastSync={},busy=0,pending=Promise.resolve(),NAMES={},deferred=false,renderLater=false,pullTimer=null,started=false;
+let SB=null,ME=null,ROLE='membre',MEMBRES=[],UID=null,DBOK=false,lastSync={},busy=0,pending=Promise.resolve(),NAMES={},deferred=false,renderLater=false,pullTimer=null,started=false,OWNER=false,telMigre=false;
+function normTel(t){
+  const brut=String(t??'').trim();if(!brut)return '';
+  let d=brut.replace(/[^\d+]/g,'');if(d.startsWith('00'))d='+'+d.slice(2);
+  if(!d.startsWith('+')){
+    d=d.replace(/\D/g,'');
+    if(d.length===10&&d[0]==='0'){const ind=/^0(696|697|596)/.test(d)?'596':/^0(690|691|590)/.test(d)?'590':/^0(694|594)/.test(d)?'594':/^0(692|693|262|263|639|269)/.test(d)?'262':'33';d='+'+ind+d.slice(1)}
+    else if(/^(596|590|594|262)\d{9}$/.test(d))d='+'+d;
+    else if(/^(696|697|596)\d{6}$/.test(d))d='+596'+d;
+    else if(/^(690|691|590)\d{6}$/.test(d))d='+590'+d;
+    else return brut;
+  }
+  const m=d.match(/^\+(596|590|594|262)(\d{9})$/);if(m)return '+'+m[1]+' '+m[2].slice(0,3)+' '+m[2].slice(3,5)+' '+m[2].slice(5,7)+' '+m[2].slice(7);
+  const f=d.match(/^\+33(\d{9})$/);if(f)return '+33 '+f[1][0]+' '+f[1].slice(1).match(/../g).join(' ');
+  return brut;
+}
 const canon=o=>JSON.stringify(o,(k,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.keys(v).sort().reduce((a,x)=>(a[x]=v[x],a),{}):v);
 function setSync(t){const e=document.getElementById('sync');if(e)e.textContent=t}
 function saveLocal(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){toast('Mémoire pleine : fais une sauvegarde')}}
@@ -134,6 +149,7 @@ async function syncDb(){
 function mergeS(loc,remote,hasCfg){
   const out=JSON.parse(JSON.stringify(loc));
   const TB=Object.assign({},loc.tomb||{},remote.tomb||{});out.tomb=TB;
+  const limite=Date.now()-90*864e5;Object.keys(TB).forEach(k=>{if(TB[k]>1&&TB[k]<limite)delete TB[k]});
   const byId=(a,b)=>{const m=new Map();(a||[]).forEach(x=>m.set(x.id,x));(b||[]).forEach(x=>{const y=m.get(x.id);if(!y||(x.maj||0)>=(y.maj||0))m.set(x.id,x)});return[...m.values()].filter(x=>!TB[x.id])};
   out.clients=byId(loc.clients,remote.clients);
   out.orders=byId(loc.orders,remote.orders);
@@ -147,7 +163,7 @@ function mergeS(loc,remote,hasCfg){
 }
 async function resetAll(){
   try{if(DBOK){const r=await SB.from('items').delete().neq('key','');if(r.error)throw r.error}}catch(e){toast('Effacement en ligne incomplet, réessaie')}
-  const TB=Object.assign({},S.tomb||{});[S.clients,S.orders,S.mouvements,S.depenses,S.avances].forEach(a=>(a||[]).forEach(x=>{TB[x.id]=1}));
+  const TB=Object.assign({},S.tomb||{});[S.clients,S.orders,S.mouvements,S.depenses,S.avances].forEach(a=>(a||[]).forEach(x=>{TB[x.id]=Date.now()}));
   S=seed();S.tomb=TB;S.cfgMaj=Date.now();S.stockInit.porc=1146;S.stockInit.legume=0;
   lastSync={};saveLocal();save();render();closeModal();toast('Application remise à zéro : stock porc 1146');
 }
@@ -195,7 +211,9 @@ async function checkMember(){
   if(!m){gate('<h2>Connexion impossible</h2><p class="muted">Vérifie ta connexion internet puis réessaie.</p><button data-act="recheck">Réessayer</button> <button class="ghost" data-act="logout">Se déconnecter</button>');return}
   if(m.statut==='refuse'){try{localStorage.removeItem(KEY)}catch(e){}gate('<h2>Accès refusé</h2><p class="muted">Le propriétaire n’a pas validé ton accès à Sensation.</p><button class="ghost" data-act="logout">Se déconnecter</button>');return}
   if(m.statut!=='accepte'){gate('<h2>Demande envoyée</h2><p class="muted">Ta demande d’accès ('+esc(m.email||ME.email)+') est en attente de validation par le propriétaire. Tu pourras utiliser l’application dès qu’il l’aura acceptée.</p><button data-act="recheck">Vérifier à nouveau</button> <button class="ghost" data-act="logout">Se déconnecter</button>');watchMe();return}
-  ROLE=m.role;startApp();
+  ROLE=m.role;
+  try{const r=await SB.rpc('est_proprietaire');OWNER=r.data===true}catch(e){OWNER=false}
+  startApp();
 }
 let meChan=null;
 function watchMe(){if(meChan)return;meChan=SB.channel('moi').on('postgres_changes',{event:'*',schema:'public',table:'membres',filter:'user_id=eq.'+ME.id},()=>{if(!started)checkMember()}).subscribe()}
@@ -234,6 +252,7 @@ function applyRemote(docs,meta){
   const live=docs.filter(d=>d.exists);
   const before=canon(S);
   S=mergeS(S,fromDocs(live),live.some(d=>d.id==='cfg'));
+  if(!telMigre){telMigre=true;let n=0;S.clients.forEach(c=>{if(c.tel){const t=normTel(c.tel);if(t!==c.tel){c.tel=t;c.maj=Date.now();n++}}});if(n)log('Numéros harmonisés',n+' fiche(s) client au format +596 696 12 34 56')}
   const now=toDocs(),rm={};live.forEach(d=>{rm[d.id]=d.data()});
   let need=false;
   Object.keys(now).forEach(k=>{if(k in rm&&canon(rm[k])===canon(now[k]))lastSync[k]=JSON.stringify(now[k]);else need=true});
@@ -247,7 +266,7 @@ function refresh(){const a=document.activeElement;if(a&&a.closest&&a.closest('#m
 document.addEventListener('focusout',()=>{setTimeout(()=>{if(renderLater){const a=document.activeElement;if(!(a&&a.closest&&a.closest('#main')&&/INPUT|TEXTAREA|SELECT/.test(a.tagName))){renderLater=false;render()}}},300)});
 function loadNames(){}
 function auteur(o){return o.auteur?(NAMES[o.auteur]||''):''}
-function tomb(id){S.tomb=S.tomb||{};S.tomb[id]=1}
+function tomb(id){S.tomb=S.tomb||{};S.tomb[id]=Date.now()}
 function log(action,detail){S.historique.unshift({t:new Date().toISOString(),action,detail});if(S.historique.length>2000)S.historique.length=2000}
 function toast(m){const t=document.createElement('div');t.className='toast';t.textContent=m;document.body.appendChild(t);setTimeout(()=>t.remove(),2600)}
 
@@ -338,7 +357,7 @@ function vAccueil(){
   const aEnc=live.reduce((s,o)=>s+reste(o),0);
   const rap=live.filter(o=>['demande','confirmee','payee','attente'].includes(o.statut)&&(o.date===t||o.date===dem));
   if(rap.length&&!notifSent){notifSent=true;notify('Sensation : '+rap.length+' récupération(s) bientôt',rap.map(o=>cl(o.clientId)?.nom).join(', '))}
-  const nAtt=ROLE==='admin'?MEMBRES.filter(m=>m.statut==='attente').length:0;
+  const nAtt=OWNER?MEMBRES.filter(m=>m.statut==='attente').length:0;
   let html=(nAtt?`<div class="info"><b>${nAtt} demande(s) d’accès en attente.</b> <button class="ghost" data-act="goAcces">Voir</button></div>`:'')+`<div class="kpi">
     <div><small>Pâtés légumes réels</small><b>${reel('legume')}</b><small>disponible à la vente : ${theo('legume')}</small></div>
     <div><small>Pâtés porc réels</small><b>${reel('porc')}</b><small>disponible à la vente : ${theo('porc')}</small></div>
@@ -399,9 +418,9 @@ function vStock(){
 }
 
 function vPlus(){
-  const subs=[['depenses','Dépenses'],['clients','Clients'],['bilan','Bilan'],['reglages','Réglages'],['recettes','Recettes'],['histo','Historique']].concat(ROLE==='admin'?[['acces','Accès'+(MEMBRES.some(m=>m.statut==='attente')?' ('+MEMBRES.filter(m=>m.statut==='attente').length+')':'')]]:[]);
+  const subs=[['depenses','Dépenses'],['clients','Clients'],['bilan','Bilan'],['reglages','Réglages'],['recettes','Recettes'],['histo','Historique']].concat(OWNER?[['acces','Accès'+(MEMBRES.some(m=>m.statut==='attente')?' ('+MEMBRES.filter(m=>m.statut==='attente').length+')':'')]]:[]);
   const seg=`<div class="seg" style="flex-wrap:wrap">${subs.map(([k,l])=>`<button data-act="plusS" data-v="${k}" class="${plusS===k?'on':''}">${l}</button>`).join('')}</div>`;
-  return seg+({depenses:vDep,clients:vClients,bilan:vBilan,reglages:vReglages,recettes:vRecettes,histo:vHisto,acces:vAcces})[ROLE!=='admin'&&plusS==='acces'?'depenses':plusS]();
+  return seg+({depenses:vDep,clients:vClients,bilan:vBilan,reglages:vReglages,recettes:vRecettes,histo:vHisto,acces:vAcces})[!OWNER&&plusS==='acces'?'depenses':plusS]();
 }
 
 function vDep(){
@@ -454,9 +473,9 @@ function vReglages(){
    <div class="grid3"><div><label>Légume</label><input name="cLegume" value="${s.couts.legume}" placeholder="à calculer"></div><div><label>Porc</label><input name="cPorc" value="${s.couts.porc}" placeholder="à calculer"></div><div><label>Box</label><input name="cBox" value="${s.couts.box}" placeholder="à calculer"></div></div>
    <label><input type="checkbox" name="ignorer" style="width:auto" ${s.ignorerNonConf?'checked':''}> Ignorer les commandes en attente ou non confirmées dans le stock disponible</label>
    <button type="submit" style="width:100%">Enregistrer les réglages</button></form></div>
-  <div class="card"><h3>Mon compte</h3><p class="muted">Connecté avec ${esc(ME?ME.email:'')}${ROLE==='admin'?' · administrateur':''}</p><button class="ghost" data-act="logout">Se déconnecter</button></div>
+  <div class="card"><h3>Mon compte</h3><p class="muted">Connecté avec ${esc(ME?ME.email:'')}${OWNER?' · propriétaire':ROLE==='admin'?' · administrateur':''}</p><button class="ghost" data-act="logout">Se déconnecter</button></div>
   <div class="card"><h3>Rappels sur le téléphone</h3><p class="muted">Les rappels s'affichent dans l'application à l'ouverture. Les notifications du téléphone ne fonctionnent que si le navigateur les autorise.</p><button class="ghost" data-act="notif">Autoriser les notifications</button></div>
-  <div class="card"><h3>Sauvegarde</h3><p class="muted">Tes données sont enregistrées sur cet appareil. Fais une sauvegarde régulièrement.</p>
+  <div class="card"><h3>Sauvegarde</h3><p class="muted">Tes données sont enregistrées en ligne et sur cet appareil.${OWNER?' Une sauvegarde complète t’est envoyée automatiquement par e-mail chaque dimanche soir.':''}</p>${OWNER?'<button data-act="sauvEmail" style="width:100%">Envoyer une sauvegarde par e-mail maintenant</button>':''}
    <div class="row"><button data-act="expCsv">Exporter commandes et dépenses (CSV)</button><button class="ghost" data-act="expIcs">Exporter les commandes vers l’agenda (.ics)</button><button class="ghost" data-act="expJson">Sauvegarde complète</button><button class="ghost" data-act="resetAll">Repartir de zéro</button><button class="ghost" data-act="copyJson">Copier la sauvegarde</button></div>
    <label>Restaurer une sauvegarde complète (fichier .json)</label><input type="file" id="imp" accept=".json,application/json">
    <label>Ou colle ici une sauvegarde copiée</label><textarea id="impTxt" placeholder="Colle le texte de la sauvegarde"></textarea><button class="ghost" data-act="impPaste">Importer la sauvegarde collée</button></div>`;
@@ -555,7 +574,8 @@ function saveOrder(f){
   const cname=g('client');if(!cname){toast('Nom du client requis');return}
   if(!g('date')){toast('Choisis une date de récupération ou livraison');return}
   let c=S.clients.find(x=>x.nom.toLowerCase()===cname.toLowerCase());
-  if(!c){c={id:uid(),nom:cname,tel:g('tel'),notes:'',lieu:'',maj:Date.now()};S.clients.push(c)}else if(g('tel')&&g('tel')!==c.tel){c.tel=g('tel');c.maj=Date.now()}
+  const telN=normTel(g('tel'));
+  if(!c){c={id:uid(),nom:cname,tel:telN,notes:'',lieu:'',maj:Date.now()};S.clients.push(c)}else if(telN&&telN!==c.tel){c.tel=telN;c.maj=Date.now()}
   const mode=g('mode');
   const o={id:g('id')||uid(),clientId:c.id,date:g('date')||today(),mode,lieu:g('lieu'),frais:mode==='retrait'?0:(+g('frais')||0),
     legume:+g('legume')||0,porc:+g('porc')||0,offLegume:+g('offLegume')||0,offPorc:+g('offPorc')||0,boxes:+g('boxes')||0,boxL:+g('boxL')||0,boxP:+g('boxP')||0,
@@ -640,7 +660,7 @@ function formClient(c={}){
 
 function saveClient(f){
   const fd=new FormData(f),g=k=>String(fd.get(k)??'').trim();
-  const c={id:g('id')||uid(),nom:g('nom'),tel:g('tel'),lieu:g('lieu'),notes:g('notes'),maj:Date.now()};
+  const c={id:g('id')||uid(),nom:g('nom'),tel:normTel(g('tel')),lieu:g('lieu'),notes:g('notes'),maj:Date.now()};
   if(!c.nom){toast('Nom requis');return}
   const old=S.clients.find(x=>x.id===c.id);
   if(old){Object.assign(old,c);log('Client modifié',c.nom)}else{S.clients.push(c);log('Client ajouté',c.nom)}
@@ -739,6 +759,7 @@ const acts={
     render()},
   expCsv:()=>expCsv(),expIcs:()=>expIcs(),icsOrder:d=>icsOrder(d.id),resetAll:()=>ask('Repartir de zéro ? Toutes les données seront effacées, y compris en ligne.',()=>resetAll()),newAvance:d=>modal(formAvance(d.id)),delAvance:d=>{tomb(d.id);S.avances=S.avances.filter(x=>x.id!==d.id);log('Avance supprimée','');save();closeModal();render()},icsOne:d=>icsOne(d.id),expJson:()=>expJson(),copyJson:()=>copyJson(),notif:()=>notifAsk(),
   closeM:()=>closeModal(),
+  sauvEmail:async()=>{toast('Envoi de la sauvegarde en cours…');try{const r=await SB.functions.invoke('sauvegarde-email',{body:{source:'application'}});if(r.error){let m=r.error.message;try{const j=await r.error.context.json();if(j&&j.erreur)m=j.erreur}catch(e){}throw new Error(m)}toast('Sauvegarde envoyée : '+r.data.commandes+' commandes, '+r.data.clients+' clients. Regarde ta boîte mail.')}catch(e){toast('Envoi impossible : '+(e.message||e))}},
   authMode:d=>vLogin(d.v),recheck:()=>checkMember(),logout:()=>logout(),
   goAcces:()=>{tab='plus';plusS='acces';render()},
   memb:d=>{if(d.v==='refuse')ask('Retirer ou refuser l’accès de cette personne ?',()=>{closeModal();setMembre(d.id,d.v)});else setMembre(d.id,d.v)},
